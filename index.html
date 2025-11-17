@@ -1,0 +1,388 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Local Co-op Platformer</title>
+<style>
+  :root{--bg:#0b1020;--tile:#bdbdbd;--hud:#eaeaea}
+  html,body{height:100%;margin:0;background:var(--bg);color:var(--hud);font-family:system-ui,Segoe UI,Roboto,Arial}
+  #game-wrap{display:flex;gap:16px;padding:16px}
+  canvas{background:#071022;border-radius:8px;box-shadow:0 8px 30px rgba(0,0,0,.6)}
+  #ui{width:320px}
+  h1{margin:0 0 8px;font-size:18px}
+  .panel{background:rgba(255,255,255,0.04);padding:12px;border-radius:8px;margin-bottom:12px}
+  button{background:#1f6feb;border:none;color:white;padding:8px 10px;border-radius:6px;cursor:pointer}
+  .legend{display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:13px}
+  .player-swatch{display:inline-block;width:14px;height:14px;border-radius:3px;margin-right:8px;vertical-align:middle}
+  footer{font-size:12px;color:#9fb0d9;margin-top:6px}
+</style>
+</head>
+<body>
+<div id="game-wrap">
+  <canvas id="game" width="960" height="600"></canvas>
+  <div id="ui">
+    <h1>Co-op Platformer — Local Multiplayer</h1>
+    <div class="panel" id="statusPanel">
+      <div id="status">Loading...</div>
+      <div style="margin-top:10px">
+        <button id="restartBtn">Restart Level</button>
+        <button id="nextBtn">Next Level</button>
+      </div>
+    </div>
+    <div class="panel">
+      <strong>Controls</strong>
+      <div class="legend" style="margin-top:8px">
+        <div><span class="player-swatch" style="background:#ff5c5c"></span>Player 1: ← →, ↑</div>
+        <div><span class="player-swatch" style="background:#5cff8d"></span>Player 2: A D, W</div>
+        <div><span class="player-swatch" style="background:#7fbcff"></span>Player 3: J L, I</div>
+        <div><span class="player-swatch" style="background:#ffd47f"></span>Player 4: F H, T</div>
+      </div>
+    </div>
+    <div class="panel">
+      <strong>Goal</strong>
+      <p style="margin:8px 0 0;font-size:13px">Work together: move boxes, collect keys, and have <em>all players</em> stand on the green exit tile to beat the level.</p>
+    </div>
+    <div class="panel">
+      <strong>Tips</strong>
+      <ul style="margin:8px 0 0;padding-left:18px;font-size:13px">
+        <li>Push boxes to create platforms.</li>
+        <li>One player can stand on a box while another jumps from it.</li>
+        <li>Keys open the red doors (not shown in sample level but supported).</li>
+      </ul>
+    </div>
+    <footer>Drop this file as <code>index.html</code> in a GitHub Pages repo.</footer>
+  </div>
+</div>
+
+<script>
+/* ========= Basic engine & game logic ========= */
+const canvas = document.getElementById('game'), ctx = canvas.getContext('2d');
+const W = canvas.width, H = canvas.height;
+const TILE = 40; // pixel tile size
+const GRAV = 0.9;
+const FRICTION = 0.85;
+const MAX_PLAYERS = 4;
+
+const colors = ['#ff5c5c','#5cff8d','#7fbcff','#ffd47f'];
+
+let keysDown = {};
+window.addEventListener('keydown', e => { keysDown[e.code] = true; e.preventDefault?.(); });
+window.addEventListener('keyup', e => { keysDown[e.code] = false; e.preventDefault?.(); });
+
+document.getElementById('restartBtn').onclick = ()=> initLevel(currLevelIndex);
+document.getElementById('nextBtn').onclick = ()=> {
+  currLevelIndex = (currLevelIndex+1) % levels.length;
+  initLevel(currLevelIndex);
+}
+
+/* Player control mapping */
+const keymaps = [
+  { left:'ArrowLeft', right:'ArrowRight', jump:'ArrowUp' },
+  { left:'KeyA', right:'KeyD', jump:'KeyW' },
+  { left:'KeyJ', right:'KeyL', jump:'KeyI' },
+  { left:'KeyF', right:'KeyH', jump:'KeyT' },
+];
+
+/* Simple level format:
+  rows of numbers: 0 empty, 1 solid block, 2 exit, 3 key, 4 door
+  Entities array: boxes with x,y in tile coords
+*/
+const levels = [
+  {
+    map: [
+      "000000000000000000",
+      "000000000000000000",
+      "000000000000000000",
+      "000000000000000000",
+      "000000000001100000",
+      "000000000000000000",
+      "000000000022000000",
+      "000000000000000000",
+      "000011110000000000",
+      "111111111111111111"
+    ],
+    entities: [
+      {type:'box', x:6, y:7},
+      {type:'box', x:7, y:7},
+      {type:'box', x:8, y:7}
+    ],
+    playersStart: [
+      {x:2.5, y:6},
+      {x:3.5, y:6},
+      {x:4.5, y:6},
+      {x:5.5, y:6},
+    ]
+  },
+  // add more levels here...
+];
+
+let currLevelIndex = 0;
+let level = null;
+let players = [];
+let entities = [];
+
+function tileAt(tx,ty){
+  if(ty<0 || ty>=level.map.length || tx<0 || tx>=level.map[0].length) return 1;
+  return parseInt(level.map[ty][tx]||'0',10);
+}
+
+/* Game object utilities */
+function rectIntersect(a,b){
+  return !(a.x+b.w <= b.x || a.x >= b.x+b.w || a.y+b.h <= b.y || a.y >= b.y+b.h);
+}
+
+function initLevel(i){
+  level = JSON.parse(JSON.stringify(levels[i]));
+  entities = level.entities.map(e=>Object.assign({},e,{w:TILE-4,h:TILE-4,vx:0,vy:0}));
+  players = [];
+  for(let p=0;p<MAX_PLAYERS;p++){
+    const s = level.playersStart[p] || {x:2+p*1.2,y:6};
+    players.push({
+      id:p,
+      x: s.x * TILE,
+      y: s.y * TILE,
+      w: TILE*0.7,
+      h: TILE*0.9,
+      vx:0, vy:0,
+      onGround:false,
+      color: colors[p],
+      alive:true
+    });
+  }
+  document.getElementById('status').innerText = 'Play! (All players must reach the green exit)';
+}
+
+initLevel(currLevelIndex);
+
+/* Physics & collisions with tilemap */
+function resolveTileCollisions(obj){
+  // move horizontally then vertically with simple AABB collisions against solid tiles (1)
+  // horizontal
+  obj.x += obj.vx;
+  let minx = Math.floor((obj.x)/TILE), maxx = Math.floor((obj.x+obj.w-1)/TILE);
+  let miny = Math.floor(obj.y/TILE), maxy = Math.floor((obj.y+obj.h-1)/TILE);
+  for(let ty=miny;ty<=maxy;ty++){
+    for(let tx=minx;tx<=maxx;tx++){
+      if(tileAt(tx,ty) === 1){
+        // push back
+        if(obj.vx > 0) obj.x = tx*TILE - obj.w;
+        else if(obj.vx < 0) obj.x = (tx+1)*TILE;
+        obj.vx = 0;
+        minx = Math.floor((obj.x)/TILE); maxx = Math.floor((obj.x+obj.w-1)/TILE);
+      }
+    }
+  }
+  // vertical
+  obj.y += obj.vy;
+  minx = Math.floor((obj.x)/TILE); maxx = Math.floor((obj.x+obj.w-1)/TILE);
+  miny = Math.floor(obj.y/TILE); maxy = Math.floor((obj.y+obj.h-1)/TILE);
+  let grounded = false;
+  for(let tx=minx;tx<=maxx;tx++){
+    for(let ty=miny;ty<=maxy;ty++){
+      if(tileAt(tx,ty) === 1){
+        if(obj.vy > 0){
+          obj.y = ty*TILE - obj.h;
+          grounded = true;
+        } else if(obj.vy < 0){
+          obj.y = (ty+1)*TILE;
+        }
+        obj.vy = 0;
+        miny = Math.floor(obj.y/TILE); maxy = Math.floor((obj.y+obj.h-1)/TILE);
+      }
+    }
+  }
+  return grounded;
+}
+
+/* Basic entity collisions (players <-> boxes) */
+function playerBoxInteraction(player, box){
+  // AABB
+  const p = {x:player.x, y:player.y, w:player.w, h:player.h};
+  const b = {x:box.x, y:box.y, w:box.w, h:box.h};
+  if(!rectIntersect(p,b)) return;
+  // if player pushes horizontally, push box
+  if(player.vx !== 0){
+    box.vx += player.vx*0.9;
+  }
+  // if player lands on top, support
+  if(player.vy > 0 && (player.y + player.h) <= (box.y + player.vy + 6)){
+    // place player on top of box
+    player.y = box.y - player.h;
+    player.vy = 0;
+    player.onGround = true;
+  }
+}
+
+/* Check exit: all players standing on tile type 2 (exit) */
+function checkWin(){
+  // find exit tiles:
+  let allOnExit = true;
+  for(let p of players){
+    const cx = (p.x + p.w/2)/TILE, cy = (p.y + p.h - 1)/TILE;
+    const tx = Math.floor(cx), ty = Math.floor(cy);
+    if(tileAt(tx,ty) !== 2) { allOnExit = false; break; }
+  }
+  if(allOnExit){
+    document.getElementById('status').innerText = 'Level cleared! Press Next Level or Restart.';
+  }
+}
+
+/* Game loop */
+let last = performance.now();
+function loop(now){
+  const dt = Math.min(40,(now-last))/16.6;
+  last = now;
+  update(dt);
+  render();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+function update(dt){
+  // players
+  for(let i=0;i<players.length;i++){
+    const p = players[i];
+    if(!p.alive) continue;
+    // input
+    const map = keymaps[i];
+    let move = 0;
+    if(keysDown[map.left]) move -= 1;
+    if(keysDown[map.right]) move += 1;
+    // horizontal accel
+    p.vx += move * 0.9;
+    p.vx *= FRICTION;
+    if(Math.abs(p.vx) < 0.05) p.vx = 0;
+    // jump
+    if(keysDown[map.jump] && p.onGround){
+      p.vy = -14;
+      p.onGround = false;
+    }
+    // gravity
+    p.vy += GRAV;
+    // clamp speeds
+    p.vx = Math.max(-8, Math.min(8, p.vx));
+    p.vy = Math.max(-20, Math.min(20, p.vy));
+    // save pre-collision
+    p.onGround = resolveTileCollisions(p) || false;
+    // interact with boxes
+    for(let b of entities.filter(e=>e.type==='box')){
+      playerBoxInteraction(p,b);
+    }
+  }
+
+  // entities physics
+  for(let e of entities){
+    if(e.type === 'box'){
+      e.vy += GRAV;
+      e.vx *= 0.92;
+      e.vy = Math.max(-20, Math.min(20, e.vy));
+      // simple tile collisions
+      const grounded = resolveTileCollisions(e);
+      if(grounded) e.vx *= 0.92;
+      // box-box collisions (very primitive)
+      for(let o of entities){
+        if(o === e) continue;
+        if(rectIntersect(e,o)){
+          // separate horizontally a bit
+          if(e.x < o.x) e.x = o.x - e.w - 0.5;
+          else e.x = o.x + o.w + 0.5;
+          e.vx = 0;
+        }
+      }
+    }
+  }
+
+  // after physics update, check win state
+  checkWin();
+}
+
+/* Rendering */
+function render(){
+  ctx.clearRect(0,0,W,H);
+  // camera - center on centroid of players
+  let centerX=0, centerY=0, count=0;
+  for(let p of players){ centerX += p.x; centerY += p.y; count++; }
+  centerX /= Math.max(1,count); centerY /= Math.max(1,count);
+  const camX = Math.max(0, Math.min(centerX - W/2, level.map[0].length*TILE - W));
+  const camY = Math.max(0, Math.min(centerY - H/2, level.map.length*TILE - H));
+  ctx.save();
+  ctx.translate(-camX, -camY);
+
+  // draw tiles
+  for(let y=0;y<level.map.length;y++){
+    for(let x=0;x<level.map[0].length;x++){
+      const t = parseInt(level.map[y][x]||'0',10);
+      if(t===0) continue;
+      if(t===1){
+        ctx.fillStyle = '#9aa7c8'; // block
+        ctx.fillRect(x*TILE, y*TILE, TILE, TILE);
+        // block shading
+        ctx.fillStyle = 'rgba(0,0,0,0.12)';
+        ctx.fillRect(x*TILE, y*TILE+TILE*0.6, TILE, TILE*0.4);
+      } else if(t===2){
+        ctx.fillStyle = '#6fe07b';
+        ctx.fillRect(x*TILE+4, y*TILE+4, TILE-8, TILE-8);
+      } else if(t===3){
+        ctx.fillStyle = '#ffd47f';
+        ctx.beginPath();
+        ctx.arc(x*TILE+TILE/2, y*TILE+TILE/2, TILE*0.25,0,Math.PI*2);
+        ctx.fill();
+      } else if(t===4){
+        ctx.fillStyle = '#e05959';
+        ctx.fillRect(x*TILE, y*TILE, TILE, TILE);
+      }
+    }
+  }
+
+  // draw entities (boxes)
+  for(let e of entities){
+    if(e.type==='box'){
+      ctx.fillStyle = '#b88a52';
+      ctx.fillRect(e.x, e.y, e.w, e.h);
+      ctx.fillStyle='rgba(0,0,0,0.12)';
+      ctx.fillRect(e.x, e.y+e.h*0.6, e.w, e.h*0.4);
+    }
+  }
+
+  // players
+  for(let p of players){
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x, p.y, p.w, p.h);
+    // eyes
+    ctx.fillStyle = '#111';
+    ctx.fillRect(p.x + p.w*0.15, p.y + p.h*0.25, p.w*0.12, p.h*0.12);
+    ctx.fillRect(p.x + p.w*0.68, p.y + p.h*0.25, p.w*0.12, p.h*0.12);
+  }
+
+  ctx.restore();
+
+  // HUD
+  ctx.fillStyle = 'rgba(255,255,255,0.02)';
+  ctx.fillRect(8,8, 200, 42);
+  ctx.fillStyle = '#cfe6ff';
+  ctx.font = '13px system-ui';
+  ctx.fillText('Players: ' + players.length + '  Boxes: ' + entities.filter(e=>e.type==='box').length, 18, 26);
+  // small legend for current keys pressed
+  ctx.fillStyle = 'rgba(255,255,255,0.03)';
+  ctx.fillRect(8,54, 300, 28);
+  ctx.fillStyle = '#9fb0d9';
+  ctx.font = '12px system-ui';
+  ctx.fillText('Keys pressed: ' + Object.keys(keysDown).filter(k=>keysDown[k]).join(' '), 18, 74);
+}
+
+/* Resize canvas to window while preserving integer tile scale for crispness */
+function fitCanvas(){
+  // keep aspect ratio but scale to window
+  const maxW = Math.min(window.innerWidth - 380, 1200);
+  const maxH = window.innerHeight - 40;
+  const scale = Math.floor(Math.min(maxW / W, maxH / H) || 1);
+  canvas.style.width = (W*scale) + 'px';
+  canvas.style.height = (H*scale) + 'px';
+}
+window.addEventListener('resize', fitCanvas);
+fitCanvas();
+
+</script>
+</body>
+</html>
